@@ -476,7 +476,7 @@ android {
   <application android:label="Notes" android:icon="@mipmap/ic_launcher"
       android:extractNativeLibs="false">
     <activity android:name="dev.cpui.CpuiActivity" android:exported="true"
-        android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density"
+        android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density|fontScale"
         android:windowSoftInputMode="adjustResize">
       <meta-data android:name="android.app.lib_name" android:value="notes"/>
       <intent-filter>
