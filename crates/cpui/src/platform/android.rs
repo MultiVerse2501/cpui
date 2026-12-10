@@ -38,13 +38,20 @@ const TEXT_EVENT: NativeMethod = native_method! {
     static fn text_event(kind: jint, text: JString) -> (),
 };
 
-/// Stores the activity and registers the native method for `CpuiActivity`.
+/// Implements `CpuiActivity.backEvent()`.
+#[allow(deprecated)] // the macro calls the deprecated `fetch_update`
+const BACK_EVENT: NativeMethod = native_method! {
+    static fn back_event() -> (),
+};
+
+/// Stores the activity and registers the native methods for `CpuiActivity`.
 pub(crate) fn set_app(app: &AndroidApp) {
     let _ = APP.set(app.clone());
     TEXT_INPUT.store(register_text_input(), Ordering::Relaxed);
 }
 
-/// Registers native methods on `CpuiInputConnection` when the activity is `CpuiActivity`.
+/// Registers native methods on `CpuiInputConnection` and `CpuiActivity` when the activity is
+/// `CpuiActivity`.
 fn register_text_input() -> bool {
     with_activity(|env, activity| {
         let loader = env
@@ -76,6 +83,8 @@ fn register_text_input() -> bool {
         let class = env.cast_local::<JClass>(class.l()?)?;
         // SAFETY: `native_method!` matches the signature; Java declares it static.
         unsafe { env.register_native_methods(&class, &[TEXT_EVENT]) }?;
+        // SAFETY: `native_method!` matches `CpuiActivity.backEvent()`, which is static.
+        unsafe { env.register_native_methods(&activity_class, &[BACK_EVENT]) }?;
         Ok(true)
     })
     .unwrap_or(false)
@@ -109,6 +118,18 @@ fn text_event<'local>(
         if let Some(app) = APP.get() {
             app.create_waker().wake();
         }
+    }
+    Ok(())
+}
+
+/// Queues Escape for a system back press and wakes the event loop.
+fn back_event<'local>(_env: &mut Env<'local>, _class: JClass<'local>) -> jni::errors::Result<()> {
+    TEXT_EVENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(TextEvent::Key(Key::Escape));
+    if let Some(app) = APP.get() {
+        app.create_waker().wake();
     }
     Ok(())
 }
@@ -408,6 +429,22 @@ pub(crate) fn set_bar_appearance(dark: bool) {
             jni_str!("setSystemBarsAppearance"),
             jni_sig!("(II)V"),
             &[JValue::Int(appearance), JValue::Int(LIGHT_BARS)],
+        )?;
+        Ok(())
+    });
+}
+
+/// Registers or unregisters system back interception while CPUI can dismiss a popup or dialog.
+pub(crate) fn set_back_handled(handled: bool) {
+    if !TEXT_INPUT.load(Ordering::Relaxed) {
+        return;
+    }
+    with_activity(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("setBackHandled"),
+            jni_sig!("(Z)V"),
+            &[JValue::Bool(handled)],
         )?;
         Ok(())
     });
