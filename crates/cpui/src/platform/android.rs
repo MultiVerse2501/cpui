@@ -32,6 +32,15 @@ static TEXT_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Text input not yet delivered.
 static TEXT_EVENTS: Mutex<Vec<TextEvent>> = Mutex::new(Vec::new());
 
+/// Latest system bar, cutout and IME insets in physical pixels, pushed from `CpuiActivity`.
+static INSETS: Mutex<Option<[i32; 4]>> = Mutex::new(None);
+
+/// Whether `INSETS` changed since the last frame poll.
+static INSETS_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// Whether `CpuiActivity` pushes insets through callbacks.
+static INSETS_CALLBACK: AtomicBool = AtomicBool::new(false);
+
 /// Implements `CpuiInputConnection.textEvent(int, String)`.
 #[allow(deprecated)] // the macro calls the deprecated `fetch_update`
 const TEXT_EVENT: NativeMethod = native_method! {
@@ -42,6 +51,12 @@ const TEXT_EVENT: NativeMethod = native_method! {
 #[allow(deprecated)] // the macro calls the deprecated `fetch_update`
 const BACK_EVENT: NativeMethod = native_method! {
     static fn back_event() -> (),
+};
+
+/// Implements `CpuiActivity.insetsChanged(int, int, int, int)`.
+#[allow(deprecated)] // the macro calls the deprecated `fetch_update`
+const INSETS_CHANGED: NativeMethod = native_method! {
+    static fn insets_changed(left: jint, top: jint, right: jint, bottom: jint) -> (),
 };
 
 /// Stores the activity and registers the native methods for `CpuiActivity`.
@@ -83,8 +98,15 @@ fn register_text_input() -> bool {
         let class = env.cast_local::<JClass>(class.l()?)?;
         // SAFETY: `native_method!` matches the signature; Java declares it static.
         unsafe { env.register_native_methods(&class, &[TEXT_EVENT]) }?;
-        // SAFETY: `native_method!` matches `CpuiActivity.backEvent()`, which is static.
-        unsafe { env.register_native_methods(&activity_class, &[BACK_EVENT]) }?;
+        // SAFETY: `native_method!` matches `CpuiActivity`'s static native methods.
+        unsafe { env.register_native_methods(&activity_class, &[BACK_EVENT, INSETS_CHANGED]) }?;
+        env.call_method(
+            activity,
+            jni_str!("enableInsetsCallback"),
+            jni_sig!("()V"),
+            &[],
+        )?;
+        INSETS_CALLBACK.store(true, Ordering::Relaxed);
         Ok(true)
     })
     .unwrap_or(false)
@@ -134,6 +156,34 @@ fn back_event<'local>(_env: &mut Env<'local>, _class: JClass<'local>) -> jni::er
     Ok(())
 }
 
+/// Records insets pushed from `CpuiActivity` and wakes the event loop if they changed.
+fn insets_changed<'local>(
+    _env: &mut Env<'local>,
+    _class: JClass<'local>,
+    left: jint,
+    top: jint,
+    right: jint,
+    bottom: jint,
+) -> jni::errors::Result<()> {
+    let sides = [left, top, right, bottom];
+    let mut guard = INSETS.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard != Some(sides) {
+        *guard = Some(sides);
+        INSETS_DIRTY.store(true, Ordering::Release);
+        if let Some(app) = APP.get() {
+            app.create_waker().wake();
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn has_insets_callback() -> bool {
+    INSETS_CALLBACK.load(Ordering::Relaxed)
+}
+
+pub(crate) fn take_insets_dirty() -> bool {
+    INSETS_DIRTY.swap(false, Ordering::AcqRel)
+}
 pub(crate) fn text_pending() -> bool {
     !TEXT_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
 }
@@ -348,6 +398,9 @@ fn with_window<T>(
 /// Insets covered by system bars, cutouts and keyboard, in physical pixels: left, top, right,
 /// bottom. `None` before Android 11 (API 30), which does not force drawing under the bars.
 pub(crate) fn insets() -> Option<[i32; 4]> {
+    if let Some(sides) = *INSETS.lock().unwrap_or_else(|e| e.into_inner()) {
+        return Some(sides);
+    }
     with_window(|env, window| {
         let view = env.call_method(
             window,
